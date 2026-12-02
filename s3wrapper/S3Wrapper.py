@@ -7,6 +7,7 @@ from os.path import basename
 from datetime import datetime
 
 from boto3.s3.transfer import TransferConfig
+from botocore.exceptions import ClientError
 from rich.prompt import Prompt
 
 from .S3Auth import S3Auth
@@ -97,13 +98,21 @@ class S3Wrapper:
             print(f"[red]|ERROR| Object {object_key} not found.")
             return False
 
-    def upload(self, file_path: str, object_key: str, stdout: bool = True, metadata: dict = None, checksum_algorithm: bool = 'SHA256') -> None:
+    def upload(
+            self,
+            file_path: str,
+            object_key: str,
+            stdout: bool = True,
+            metadata: dict = None,
+            checksum_algorithm: str | None = 'SHA256'
+    ) -> None:
         """
         Upload a file to the S3 bucket.
         :param file_path: Local path of the file to upload.
         :param object_key: Key of the object in the S3 bucket.
         :param stdout: Whether to print upload information.
         :param metadata: Dictionary of metadata to attach to the object.
+        :param checksum_algorithm: Algorithm of the checksum S3 stores for the object; None keeps the default multipart upload.
         """
         if stdout:
             print(f"[green]|INFO| Uploading [cyan]{basename(file_path)}[/] to [cyan]{self.bucket}/{object_key}[/]")
@@ -114,12 +123,14 @@ class S3Wrapper:
         if metadata:
             extra_args['Metadata'] = metadata
 
-        # A multipart upload gets only a composite checksum (SHA256 of the part checksums), not the hash
-        # of the file, so files up to the single PUT limit are uploaded in one request.
+        # S3 combines part checksums into a full-object checksum only for CRC algorithms; for the others a
+        # multipart upload gets a composite checksum, so files up to the single PUT limit go in one request.
+        # s3transfer uses multipart when size >= threshold, hence the + 1.
         config = None
         if checksum_algorithm:
             extra_args['ChecksumAlgorithm'] = checksum_algorithm
-            config = TransferConfig(multipart_threshold=SINGLE_PUT_LIMIT)
+            if not checksum_algorithm.upper().startswith('CRC'):
+                config = TransferConfig(multipart_threshold=SINGLE_PUT_LIMIT + 1)
 
         self.s3.upload_file(
             file_path, self.bucket, object_key, ExtraArgs=extra_args if extra_args else None, Config=config
@@ -246,17 +257,17 @@ class S3Wrapper:
         if not headers:
             return False
 
-        if stdout:
-            print(f"[green]|INFO| Adding {checksum_algorithm} checksum to [cyan]{self.bucket}/{object_key}[/]")
-
-        if headers['ContentLength'] > 5 * 1024 ** 3:
+        if headers['ContentLength'] > SINGLE_PUT_LIMIT:
             print(f"[red]|ERROR| Object [cyan]{object_key}[/] is too large to add checksum.")
             return False
+
+        if stdout:
+            print(f"[green]|INFO| Adding {checksum_algorithm} checksum to [cyan]{self.bucket}/{object_key}[/]")
 
         try:
             # S3 forbids a self-copy that changes nothing, so metadata must be replaced
             # explicitly (re-applying the existing values) for the checksum to be stored.
-            self.s3.copy_object(
+            result = self.s3.copy_object(
                 Bucket=self.bucket,
                 Key=object_key,
                 CopySource={'Bucket': self.bucket, 'Key': object_key},
@@ -264,11 +275,18 @@ class S3Wrapper:
                 MetadataDirective='REPLACE',
                 Metadata=headers.get('Metadata', {}),
                 ContentType=headers.get('ContentType', 'binary/octet-stream')
-            )
-            return True
+            )['CopyObjectResult']
         except Exception as e:
             print(f"[red]|ERROR| Failed to add checksum to [cyan]{object_key}[/]: {e}")
             return False
+
+        if result.get('ChecksumType') != 'FULL_OBJECT':
+            print(
+                f"[red]|ERROR| S3 stored no full-object {checksum_algorithm} checksum for [cyan]{object_key}[/], "
+                f"checksum type: {result.get('ChecksumType')}"
+            )
+            return False
+        return True
 
     def add_checksums_all(self, s3_dir: str = None, checksum_algorithm: str = 'SHA256') -> None:
         """
@@ -327,27 +345,30 @@ class S3Wrapper:
 
     def _get_stored_sha256(self, object_key: str, checksum_algorithm: str = 'SHA256') -> str | None:
         """
-        Read the SHA256 checksum that S3 stored for the object, without downloading it.
-        Returns None for multipart (composite) checksums or when no checksum is stored.
+        Read the full-object checksum that S3 stored for the object, without downloading it.
         :param object_key: Key of the object in the S3 bucket.
         :param checksum_algorithm: Algorithm of the checksum.
-        :return: SHA256 hash as a hex string, or None if unavailable.
+        :return: Hash as a hex string, or None if S3 has no full-object checksum of this algorithm.
         """
         try:
             response = self.s3.get_object_attributes(
                 Bucket=self.bucket,
                 Key=object_key,
-                ObjectAttributes=['Checksum', 'ObjectParts']
+                ObjectAttributes=['Checksum']
             )
-            checksum = response.get('Checksum', {})
-            checksum_b64 = checksum.get(f'Checksum{checksum_algorithm}')
-            # A multipart upload stores a checksum of the part checksums, not the hash of the object,
-            # and get_object_attributes returns it without the "-<parts>" suffix.
-            if not checksum_b64 or checksum.get('ChecksumType') == 'COMPOSITE' or 'ObjectParts' in response:
-                return None
-            return base64.b64decode(checksum_b64).hex()
-        except Exception:
+        except ClientError as e:
+            print(
+                f"[red]|WARNING| Can't read the stored checksum of [cyan]{object_key}[/]: "
+                f"{e.response.get('Error', {}).get('Code')}"
+            )
             return None
+
+        # A COMPOSITE checksum is a hash of the part checksums, not the hash of the object.
+        checksum = response.get('Checksum', {})
+        checksum_b64 = checksum.get(f'Checksum{checksum_algorithm}')
+        if checksum.get('ChecksumType') != 'FULL_OBJECT' or not checksum_b64:
+            return None
+        return base64.b64decode(checksum_b64).hex()
 
     def _check_bucket_name(self, bucket_name: str) -> str | None:
         """
